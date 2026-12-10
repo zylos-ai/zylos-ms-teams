@@ -141,6 +141,25 @@ describe('scripts/send.js owner-reply exception (review item 5)', () => {
     path.resolve('scripts/send.js'), '19:c@thread.tacv2;messageid=1|type:channel|msg:m1', text,
   ], { env: { ...process.env, HOME: home }, timeout: 15000 }).then(() => null, (e) => e);
 
+  function runStdin(content, attachments) {
+    const packet = {
+      version: 1,
+      c4_id: 42,
+      channel: 'ms-teams',
+      endpoint_id: '19:c@thread.tacv2;messageid=1|type:channel|msg:m1',
+      session_group: 'ms-teams',
+      content,
+    };
+    if (attachments) packet.attachments = attachments;
+    return new Promise(resolve => {
+      const child = execFile(process.execPath, [path.resolve('scripts/send.js')], {
+        env: { ...process.env, HOME: home },
+        timeout: 15000,
+      }, (err, _stdout, stderr) => resolve(err && { code: err.code, stderr }));
+      child.stdin.end(JSON.stringify(packet));
+    });
+  }
+
   it('every chunk is sent as a required reply, even with replyStyle=new', async () => {
     const err = await run('x'.repeat(9000));
     expect(err).toBeNull();
@@ -156,5 +175,17 @@ describe('scripts/send.js owner-reply exception (review item 5)', () => {
     expect(err?.code).toBe(1);
     expect(err.stderr).toContain('outbound blocked: media');
     expect(payloads).toEqual([]);
+  });
+
+  it('refuses native media under the same owner-reply exception before contacting the service', async () => {
+    const err = await runStdin('', [{ kind: 'image', path: '/tmp/x.png', name: 'x.png' }]);
+    expect(err?.code).toBe(1);
+    expect(err.stderr).toContain('outbound blocked: media');
+    expect(payloads).toEqual([]);
+  });
+
+  it('validates stdin SKIP without sending a Teams message', async () => {
+    expect(await runStdin('[SKIP]')).toBeNull();
+    expect(payloads).toEqual([{ c4Packet: expect.objectContaining({ content: '[SKIP]' }) }]);
   });
 });

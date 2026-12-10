@@ -12,6 +12,11 @@ description: >-
   Config at ~/zylos/components/ms-teams/config.json. Service: pm2 zylos-ms-teams.
 type: communication
 
+c4:
+  delivery: stdin
+c4_capabilities:
+  attachments: true
+
 lifecycle:
   npm: true
   service:
@@ -170,19 +175,16 @@ stored type is blocked.
 
 ## Media Messages
 
-```bash
-# Send image
-cat <<'EOF' | node ~/zylos/.claude/skills/comm-bridge/scripts/c4-send.js "ms-teams" "<conversationId>|type:dm|user:<aadObjectId>"
-[MEDIA:image]/path/to/photo.png
-EOF
+Send attachments per the comm-bridge rules. Teams sends supported images as
+inline attachments in a single activity with the optional message body.
+Native delivery supports up to 10 images with a combined size of up to 25 MiB.
+The channel owner-reply exception permits text only.
 
-# Send file
-cat <<'EOF' | node ~/zylos/.claude/skills/comm-bridge/scripts/c4-send.js "ms-teams" "<conversationId>|type:dm|user:<aadObjectId>"
-[MEDIA:file]/path/to/document.pdf
-EOF
-```
-
-Images are sent as inline base64 attachments. Other file types are sent as a text reference.
+Native document delivery returns an error before sending any part of the
+message. Personal chat document uploads require a file consent flow. Group
+and channel document uploads require a Microsoft Graph file integration.
+On older Core versions, legacy media messages still deliver inline images
+and display document filenames as text.
 
 ## On-Demand Attachment Download
 

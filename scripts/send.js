@@ -20,39 +20,33 @@ import { splitMarkdownMessage } from '../src/lib/markdown-split.js';
 import { parseCardMarker } from '../src/lib/card-send.js';
 import { getConversationReference } from '../src/lib/conversation-store.js';
 import { outboundDecision, findLoggedMessage } from '../src/lib/outbound-policy.js';
+import { parseEndpoint } from '../src/lib/outbound-delivery.js';
 
 const MAX_LENGTH = 4000;
 
 const args = process.argv.slice(2);
-if (args.length < 2) {
-  console.error('Usage: send.js <endpoint> <message>');
+let packet;
+try {
+  if (args.length === 1 || (args.length === 0 && process.stdin.isTTY)) {
+    throw new Error('Usage: send.js <endpoint> <message> or send a C4 delivery packet on stdin');
+  }
+  if (args.length === 0) {
+    packet = JSON.parse(fs.readFileSync(0, 'utf8'));
+    if (packet?.version !== 1 || packet.channel !== 'ms-teams' ||
+        typeof packet.endpoint_id !== 'string' || !packet.endpoint_id ||
+        typeof packet.content !== 'string') throw new Error('Invalid Teams C4 delivery packet');
+  }
+} catch (err) {
+  console.error(`Error: ${err.message}`);
   process.exit(1);
 }
 
-const rawEndpoint = args[0];
-const message = args.slice(1).join(' ');
-
-const ENDPOINT_KEYS = new Set(['type', 'user', 'msg']);
-
-function parseEndpoint(endpoint) {
-  const parts = endpoint.split('|');
-  const result = { conversationId: parts[0] };
-  for (const part of parts.slice(1)) {
-    const colonIdx = part.indexOf(':');
-    if (colonIdx > 0) {
-      const key = part.substring(0, colonIdx);
-      if (!ENDPOINT_KEYS.has(key)) continue;
-      const value = part.substring(colonIdx + 1);
-      result[key] = value;
-    }
-  }
-  return result;
-}
-
-const parsedEndpoint = parseEndpoint(rawEndpoint);
+const message = packet ? packet.content : args.slice(1).join(' ');
+const parsedEndpoint = parseEndpoint(packet ? packet.endpoint_id : args[0]);
+const hasNativeAttachments = !!packet && Object.hasOwn(packet, 'attachments');
 
 const config = getConfig();
-if (!config.enabled) {
+if (!config.enabled && (hasNativeAttachments || message.trim() !== '[SKIP]')) {
   console.error('Error: ms-teams is disabled in config');
   process.exit(1);
 }
@@ -79,12 +73,12 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function sendViaInternal(conversationId, text, { replyToId, attachments, returnActivityId } = {}) {
+async function sendViaInternal(conversationId, text, { replyToId, attachments, returnActivityId, c4Packet } = {}) {
   const port = config.port || 3978;
-  const payload = {
+  const payload = c4Packet ? { c4Packet } : {
     conversationId,
     text,
-    type: parsedEndpoint.type || 'dm'
+    type: parsedEndpoint.type || 'dm',
   };
   if (replyToId) payload.replyToId = replyToId;
   if (attachments?.length) payload.attachments = attachments;
@@ -99,7 +93,7 @@ async function sendViaInternal(conversationId, text, { replyToId, attachments, r
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    const timeout = setTimeout(() => controller.abort(), hasNativeAttachments ? 45_000 : 15_000);
 
     try {
       const response = await fetch(`http://127.0.0.1:${port}/internal/send`, {
@@ -267,19 +261,33 @@ async function assertOutboundAllowed() {
 
 async function send() {
   try {
-    await assertOutboundAllowed();
-    const media = parseMediaPrefix(message);
-    if (media && replyOnly) {
-      throw new Error('outbound blocked: media cannot be sent as a threaded reply here; only text replies to the owner message are allowed');
+    if (packet && !hasNativeAttachments) {
+      await sendViaInternal(parsedEndpoint.conversationId, message, { c4Packet: packet });
     }
-    if (media) {
-      await sendMedia(media.mediaType, media.filePath);
+    if (!hasNativeAttachments && message.trim() === '[SKIP]') {
+      // Preserve the legacy best-effort cleanup timeout.
+      setTimeout(() => process.exit(0), 3000);
+      await removeThinkingReaction();
+      process.exit(0);
+    }
+    await assertOutboundAllowed();
+    if (hasNativeAttachments) {
+      if (replyOnly) throw new Error('outbound blocked: media cannot be sent as a threaded reply here');
+      await sendViaInternal(parsedEndpoint.conversationId, message, { c4Packet: packet });
     } else {
-      const card = parseCardMarker(message);
-      if (card) {
-        await sendCard(card);
+      const media = parseMediaPrefix(message);
+      if (media && replyOnly) {
+        throw new Error('outbound blocked: media cannot be sent as a threaded reply here; only text replies to the owner message are allowed');
+      }
+      if (media) {
+        await sendMedia(media.mediaType, media.filePath);
       } else {
-        await sendText(message);
+        const card = parseCardMarker(message);
+        if (card) {
+          await sendCard(card);
+        } else {
+          await sendText(message);
+        }
       }
     }
     await removeThinkingReaction();
@@ -291,9 +299,4 @@ async function send() {
   }
 }
 
-if (message.trim() === '[SKIP]') {
-  removeThinkingReaction().catch(() => {}).finally(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000);
-} else {
-  send();
-}
+send();

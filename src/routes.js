@@ -10,6 +10,8 @@ import { buildAuthUrl, consumeState, exchangeCode, hasAuth, sendReaction, remove
 import { validateClientState } from './lib/channel-subscriptions.js';
 import { recordSentMessage } from './lib/sent-message-cache.js';
 import { botConnectorErrorMessage, readActivityIdFromResponse } from './lib/bot-connector.js';
+import { parseEndpoint, readNativeImages, validateC4Delivery } from './lib/outbound-delivery.js';
+import { findLoggedMessage, outboundDecision } from './lib/outbound-policy.js';
 
 function sanitizePrefix(raw) {
   if (!raw) return '';
@@ -76,12 +78,28 @@ export function registerRoutes(expressApp, deps) {
       return res.status(403).json({ error: 'unauthorized' });
     }
 
-    const { conversationId, text, type, replyToId, attachments, returnActivityId, requireReply } = req.body || {};
+    let { conversationId, text, type, replyToId, attachments } = req.body || {};
+    const { c4Packet, returnActivityId, requireReply } = req.body || {};
+    let nativeEndpoint;
+    if (Object.hasOwn(req.body || {}, 'c4Packet')) {
+      try {
+        if (!await validateC4Delivery(c4Packet)) {
+          return res.status(400).json({ error: 'Teams C4 packet does not match a stored outbound message' });
+        }
+      } catch {
+        return res.status(500).json({ error: 'Cannot validate Teams delivery against the C4 store' });
+      }
+      if (!Object.hasOwn(c4Packet, 'attachments')) return res.json({ ok: true });
+      nativeEndpoint = parseEndpoint(c4Packet.endpoint_id);
+      conversationId = nativeEndpoint.conversationId;
+      type = nativeEndpoint.type || 'dm';
+      replyToId = nativeEndpoint.msg;
+      text = c4Packet.content;
+      attachments = c4Packet.attachments;
+    }
     if (!conversationId || (!text && !attachments?.length)) {
       return res.status(400).json({ error: 'missing conversationId or message content' });
     }
-
-    stopTyping(conversationId);
 
     try {
       const baseConvId = conversationId.split(';')[0];
@@ -90,7 +108,20 @@ export function registerRoutes(expressApp, deps) {
         return res.status(404).json({ error: 'no conversation reference found' });
       }
 
-      const routeConfig = resolveRouteConfig(type || 'dm', conversationId, getConfig());
+      const config = getConfig();
+      if (nativeEndpoint) {
+        const decision = outboundDecision(config, nativeEndpoint, { ref: reference, findMessage: findLoggedMessage });
+        if (!config.enabled || decision.reason || decision.replyOnly) {
+          return res.status(403).json({ error: 'outbound blocked: native media is not allowed for this destination' });
+        }
+        try {
+          attachments = await readNativeImages(attachments);
+        } catch (err) {
+          return res.status(400).json({ error: err.reason ? 'Teams attachment source is not readable or allowed' : err.message });
+        }
+      }
+      stopTyping(conversationId);
+      const routeConfig = resolveRouteConfig(type || 'dm', conversationId, config);
       // requireReply: the outbound policy only allowed this send as a threaded
       // channel reply; never degrade it to a plain post.
       const effectiveReplyToId = requireReply ? replyToId : (routeConfig.replyStyle === 'new' ? '' : replyToId);
@@ -148,7 +179,7 @@ export function registerRoutes(expressApp, deps) {
         message_id: activityId || `bot:${Date.now()}`,
         user_id: 'bot',
         user_name: botName,
-        text: (text || '[card]').substring(0, 500),
+        text: (text || (nativeEndpoint ? '[image]' : '[card]')).substring(0, 500),
       });
 
       const result = { ok: true };
